@@ -114,6 +114,32 @@
     .sx-pill { @apply px-1.5 py-0; }
     .sx-group-inner { position: sticky; left: 0.625rem; width: min(100%, calc(100cqw - 1.25rem)); }
 
+    /* 上下捲動時固定工具列、表頭與目前商品的標題列。
+       工具列（搜尋／篩選／批次／勾選數）黏在導覽列下方；導覽列、工具列、底部批次列的實際高度由 JS
+       寫進 CSS 變數（工具列會因批次面板、手機換行變高）。表頭固定高度，商品標題列才知道要黏在哪。
+       z-index：表頭 > 商品標題列 > 規格列的固定欄 */
+    .shop-sticky-tools {
+        @apply sticky z-20 bg-paper;
+        top: var(--site-header-h, 3.5rem);
+        padding-top: 0.5rem; margin-top: -0.5rem; /* 黏住時和導覽列之間留白，不讓表格內容從縫隙露出 */
+    }
+    .sx-scroll { --sx-head-h: 2.5rem; --sx-stick: calc(var(--site-header-h, 3.5rem) + var(--tools-h, 6rem)); }
+    .sx-table thead th { position: sticky; top: var(--sx-stick); z-index: 4; height: var(--sx-head-h); padding-top: 0; padding-bottom: 0; }
+    .sx-table thead th.sx-sticky { z-index: 5; }
+    .sx-table-sp .sx-group > td { position: sticky; top: calc(var(--sx-stick) + var(--sx-head-h)); z-index: 3; }
+    /* 桌機：表格不必左右滑，overflow-x: clip 不會變成捲動容器，表頭直接黏在頁面上（只有一層捲動） */
+    @media (min-width: 768px) {
+        .sx-scroll { overflow-x: clip; }
+    }
+    /* 手機：表格要在框內左右滑，框是捲動容器，sticky 只能相對框——框限高、框內上下捲 */
+    @media (max-width: 767.98px) {
+        .sx-scroll {
+            --sx-stick: 0px;
+            max-height: max(16rem, calc(100dvh - var(--site-header-h, 3.5rem) - var(--tools-h, 6rem) - var(--foot-h, 0px) - 0.75rem));
+            overflow-y: auto;
+        }
+    }
+
     @media (max-width: 767.98px) {
         /* 表格不改卡片：固定欄縮窄，其他欄靠橫向捲動 */
         .sx-table { min-width: 620px; font-size: 13px; }

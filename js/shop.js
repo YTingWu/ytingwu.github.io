@@ -131,8 +131,29 @@
     }
 
     // ---------- 初始化 ----------
+    // 固定工具列與表格框高度要用的實際高度（CSS 變數）：導覽列、各分頁工具列、底部批次列。
+    // 隱藏的分頁量到 0，切過去尺寸一變 ResizeObserver 就會重算
+    function watchStickyOffsets() {
+        const header = document.querySelector('.site-header');
+        const pairs = [[$('tabOwn'), $('ownTools'), null], [$('tabShopee'), $('spTools'), $('rpFooter')]];
+        const sync = () => {
+            if (header) document.documentElement.style.setProperty('--site-header-h', `${header.offsetHeight}px`);
+            for (const [tab, tools, foot] of pairs) {
+                tab.style.setProperty('--tools-h', `${tools.offsetHeight}px`);
+                // 底部批次列是 sticky、上方有 mt-3（0.75rem）
+                tab.style.setProperty('--foot-h', foot && foot.offsetHeight ? `${foot.offsetHeight + 12}px` : '0px');
+            }
+        };
+        sync();
+        if ('ResizeObserver' in window) {
+            const ro = new ResizeObserver(sync);
+            [header, ...pairs.flat()].forEach(el => el && ro.observe(el));
+        }
+    }
+
     async function init() {
         if (storage._mem) $('storageWarning').hidden = false;
+        watchStickyOffsets();
         // 快速計算以前存的（新制）設定搬進自建商品；快速計算頁也會做，誰先開誰搬
         let mig = { moved: 0 };
         try { mig = SD.migrateQuickConfigsInStorage(storage); } catch (e) { /* 搬不了不影響賣場頁 */ }
@@ -261,6 +282,17 @@
             `<select class="field field-sm page-size" id="${scope}PageSize" data-scope="${scope}">${PAGE_SIZES.map(x => `<option value="${x}"${x === st.size ? ' selected' : ''}>${x}</option>`).join('')}</select>` +
             `<span>筆，共 ${total} ${scope === 'sp' ? '個商品' : '筆'}</span></div>` +
             (pages > 1 ? `<nav class="ov-pages num" aria-label="分頁">${items.join('')}</nav>` : '');
+    }
+
+    // 表格框內自己捲（固定表頭）：重畫時保留框內捲動位置，換頁（resetScroll）才回到頂端
+    function mountTable(host, html, resetScroll) {
+        const old = host.querySelector('.sx-scroll');
+        const pos = old && !resetScroll ? [old.scrollTop, old.scrollLeft] : [0, 0];
+        host.innerHTML = html;
+        const box = host.querySelector('.sx-scroll');
+        if (!box) return;
+        box.scrollTop = pos[0];
+        box.scrollLeft = pos[1];
     }
 
     function paginate(st, rows) {
@@ -398,10 +430,13 @@ ${isShop ? '' : `<th class="sx-c-num">${sortTh('eventProfit', '促銷檔期淨�
 ${isShop ? '' : `<td class="sx-c-num c-evt">${profitCell(m, m.event, low)}</td>`}
 <td class="sx-c-act">${productMenu(shop, p)}</td></tr>`;
         }).join('');
-        $('ownBody').innerHTML = `<div class="sx-scroll"><table class="sx-table"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
+        mountTable($('ownBody'), `<div class="sx-scroll"><table class="sx-table"><thead>${head}</thead><tbody>${body}</tbody></table></div>`, ui.own.resetScroll);
+        ui.own.resetScroll = false;
     }
 
     // ---------- 蝦皮商品 ----------
+    // 規格依名稱排序（numeric：110cm 排在 130cm 前面，不會出現 1000 排在 200 前面）
+    const VAR_NAME_COLLATOR = new Intl.Collator('zh-Hant', { numeric: true });
     function spGroups(shop) {
         const q = $('spSearch').value.trim().toLowerCase();
         const filter = $('spFilter').value;
@@ -415,7 +450,7 @@ ${isShop ? '' : `<td class="sx-c-num c-evt">${profitCell(m, m.event, low)}</td>`
                 const m = SD.variationMetrics(shop, p, v, ctx);
                 if (matchVarFilter(filter, p, v, m, low)) vs.push({ v, m });
             }
-            if (vs.length) groups.push({ p, vs });
+            if (vs.length) groups.push({ p, vs: vs.sort((a, b) => VAR_NAME_COLLATOR.compare(a.v.name || '', b.v.name || '')) });
         }
         return groups;
     }
@@ -495,7 +530,8 @@ ${isShop ? '' : `<td class="sx-c-num c-evt">${profitCell(m, m.event, low)}</td>`
 <div class="sx-name-main"><div class="ov-name" title="${esc(p.name)}">${esc(p.name)}</div><div class="ov-sub">${productChips(shop, p)}</div></div>${productMenu(shop, p)}</div></td></tr>` +
                     vs.map(({ v, m }) => spVarRow(shop, p, v, m, low, isShop)).join('');
             }).join('');
-            $('spList').innerHTML = `<div class="sx-scroll"><table class="sx-table sx-table-sp"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
+            mountTable($('spList'), `<div class="sx-scroll"><table class="sx-table sx-table-sp"><thead>${head}</thead><tbody>${body}</tbody></table></div>`, ui.sp.resetScroll);
+            ui.sp.resetScroll = false;
         }
         updateSpSelection();
         updateRpFooter();
@@ -1440,6 +1476,7 @@ ${plan.unmatched.map(u => `<div class="flex flex-wrap items-center gap-2 py-2 bo
                 case 'page': {
                     const sc = t.dataset.scope;
                     ui[sc].page = Number(t.dataset.page);
+                    ui[sc].resetScroll = true;
                     sc === 'own' ? renderOwn() : renderShopee();
                     $(sc === 'own' ? 'ownSelBar' : 'spCount').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
                     break;
