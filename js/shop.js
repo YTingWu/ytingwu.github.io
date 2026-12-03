@@ -461,10 +461,11 @@ ${isShop ? '' : `<td class="sx-c-num c-evt">${profitCell(m, m.event, low)}</td>`
             { label: '待補進價／類別', value: sum.incomplete, cls: sum.incomplete ? 'text-accent' : '', filter: 'incomplete' },
         ], filter);
 
-        if (shop.salesFile) {
+        const oldest = SD.oldestSalesFile(shop);
+        if (oldest) {
             const stale = SD.isStale(shop);
-            const ft = shop.salesFile.fileTime;
-            $('spFreshness').innerHTML = `<div class="sp-fresh ${stale ? 'note' : 'note-plain'}"><i class="bi bi-clock-history" aria-hidden="true"></i><span>售價與庫存來自 <strong>${fmtTime(SD.salesDataTime(shop))}</strong> ${ft ? '從蝦皮下載' : '匯入'}的檔案` +
+            const n = shop.salesFiles.length;
+            $('spFreshness').innerHTML = `<div class="sp-fresh ${stale ? 'note' : 'note-plain'}"><i class="bi bi-clock-history" aria-hidden="true"></i><span>售價與庫存來自 ${n > 1 ? `${n} 份檔案，最舊的是 ` : ''}<strong>${fmtTime(SD.salesDataTime(shop))}</strong> ${oldest.fileTime ? '從蝦皮下載' : '匯入'}${n > 1 ? '' : '的檔案'}` +
                 (stale ? '，已超過 24 小時，期間的訂單可能讓庫存變少；建議重新下載、匯入後再改。' : '。') + `</span></div>`;
         } else {
             $('spFreshness').innerHTML = `<div class="sp-fresh note"><i class="bi bi-exclamation-triangle" aria-hidden="true"></i><span>還沒有「價格及庫存」原檔，產生批次更新檔前請先<a href="#" data-action="import-shopee">重新匯入</a>。</span></div>`;
@@ -839,10 +840,11 @@ ${def.hint ? `<p class="hint mt-2">${def.hint}</p>` : ''}`;
     }
 
     // ---------- 從蝦皮匯入 ----------
-    const im = { files: [], b64: null, fileTime: null, plan: null, targetId: null, catPicks: {}, keepDrafts: true };
+    // entries：已選的檔案（可分幾次選、可移除），{ key, name, parsed, b64, error }；files：其中可用的解析結果
+    const im = { entries: [], files: [], plan: null, targetId: null, catPicks: {}, keepDrafts: true };
 
     function openImport() {
-        Object.assign(im, { files: [], b64: null, plan: null, targetId: currentShop().id, catPicks: {}, keepDrafts: true });
+        Object.assign(im, { entries: [], files: [], plan: null, targetId: currentShop().id, catPicks: {}, keepDrafts: true });
         $('imFiles').value = '';
         $('imFileStatus').innerHTML = '';
         $('imPlan').innerHTML = '';
@@ -852,36 +854,53 @@ ${def.hint ? `<p class="hint mt-2">${def.hint}</p>` : ''}`;
     }
 
     async function onImportFiles(fileList) {
-        const files = [...fileList];
-        const parsed = [];
-        const status = [];
-        im.b64 = null;
-        for (const f of files) {
+        for (const f of [...fileList]) {
+            const key = `${f.name}|${f.size}`;
+            if (im.entries.some(e => e.key === key)) continue; // 同一份選兩次：略過
+            const entry = { key, name: f.name, parsed: null, b64: null, error: null };
             try {
                 const buf = await f.arrayBuffer();
                 const r = await SX.parseShopeeXlsx(buf, f.name);
-                if (!r.type) { status.push(`<div class="im-file"><i class="bi bi-x-circle text-accent"></i> ${esc(f.name)}：不是「價格及庫存」或「備貨天數」模板</div>`); continue; }
-                if (parsed.some(x => x.type === r.type)) { status.push(`<div class="im-file"><i class="bi bi-exclamation-circle text-accent"></i> ${esc(f.name)}：重複的${r.type === 'sales' ? '「價格及庫存」' : '「備貨天數」'}，只用第一份</div>`); continue; }
-                parsed.push(r);
-                if (r.type === 'sales') { im.b64 = bufToB64(buf); im.fileTime = SX.fileTimestamp(f.name); }
-                const ft = SX.fileTimestamp(f.name);
-                const old = ft && Date.now() - ft > SD.STALE_MS;
-                status.push(`<div class="im-file"><i class="bi bi-check-circle"></i> ${esc(f.name)}：${r.type === 'sales' ? '價格及庫存' : '備貨天數'}，${r.rows.length} 個規格（蝦皮賣場 ${esc(r.shopId || '?')}${ft ? `，${fmtTime(ft)} 下載` : ''}）</div>` +
-                    (old && r.type === 'sales' ? `<div class="im-file"><i class="bi bi-clock-history text-accent"></i> 這份檔案是 ${fmtTime(ft)} 從蝦皮下載的，已超過 24 小時，庫存可能已經變動；要調價或改庫存的話建議重新下載。</div>` : ''));
+                if (!r.type) entry.error = '不是「價格及庫存」或「備貨天數」模板';
+                else {
+                    r.fileTime = SX.fileTimestamp(f.name);
+                    entry.parsed = r;
+                    if (r.type === 'sales') entry.b64 = bufToB64(buf);
+                }
             } catch (e) {
-                status.push(`<div class="im-file"><i class="bi bi-x-circle text-accent"></i> ${esc(f.name)}：${esc(e.message)}</div>`);
+                entry.error = e.message;
             }
+            im.entries.push(entry);
         }
-        const has = t => parsed.some(x => x.type === t);
-        if (parsed.length && !has('sales')) status.push('<div class="im-file"><i class="bi bi-exclamation-triangle text-accent"></i> 缺「價格及庫存」：新商品需要它才有售價；只更新既有商品的分類／備貨天數可以不用。</div>');
-        if (parsed.length && !has('dts')) status.push('<div class="im-file"><i class="bi bi-exclamation-triangle text-accent"></i> 缺「備貨天數」：新商品需要它才能對應手續費率；只更新既有商品的售價／庫存可以不用。</div>');
+        $('imFiles').value = ''; // 讓移除後可以再選同一份
+        onImportEntriesChanged(true);
+    }
+
+    function onImportEntriesChanged(pickTarget) {
+        const parsed = im.entries.filter(e => e.parsed).map(e => e.parsed);
+        const typeName = t => (t === 'sales' ? '價格及庫存' : '備貨天數');
+        const count = t => parsed.filter(x => x.type === t).length;
+        const status = im.entries.map(e => {
+            const rm = `<button type="button" class="btn btn-ghost btn-sm" data-action="im-remove" data-key="${esc(e.key)}" aria-label="移除 ${esc(e.name)}"><i class="bi bi-x-lg"></i></button>`;
+            if (!e.parsed) return `<div class="im-file flex items-center gap-2"><span class="flex-1 min-w-0"><i class="bi bi-x-circle text-accent"></i> ${esc(e.name)}：${esc(e.error)}</span>${rm}</div>`;
+            const r = e.parsed;
+            const ft = r.fileTime;
+            const old = ft && Date.now() - ft > SD.STALE_MS;
+            return `<div class="im-file flex items-center gap-2"><span class="flex-1 min-w-0"><i class="bi bi-check-circle"></i> ${esc(e.name)}：${typeName(r.type)}，${r.rows.length} 個規格（蝦皮賣場 ${esc(r.shopId || '?')}${ft ? `，${fmtTime(ft)} 下載` : ''}）</span>${rm}</div>` +
+                (old && r.type === 'sales' ? `<div class="im-file"><i class="bi bi-clock-history text-accent"></i> 這份檔案是 ${fmtTime(ft)} 從蝦皮下載的，已超過 24 小時，庫存可能已經變動；要調價或改庫存的話建議重新下載。</div>` : '');
+        });
+        if (count('sales') > 1 || count('dts') > 1) status.push(`<div class="im-file"><i class="bi bi-files"></i> 合併：${['sales', 'dts'].filter(count).map(t => `「${typeName(t)}」${count(t)} 份`).join('、')}（同一個規格在多份裡都有時，以下載時間最新的為準）</div>`);
+        if (parsed.length && !count('sales')) status.push('<div class="im-file"><i class="bi bi-exclamation-triangle text-accent"></i> 缺「價格及庫存」：新商品需要它才有售價；只更新既有商品的分類／備貨天數可以不用。</div>');
+        if (parsed.length && !count('dts')) status.push('<div class="im-file"><i class="bi bi-exclamation-triangle text-accent"></i> 缺「備貨天數」：新商品需要它才能對應手續費率；只更新既有商品的售價／庫存可以不用。</div>');
         $('imFileStatus').innerHTML = status.join('');
         im.files = parsed;
         im.catPicks = {};
-        // 檔案的蝦皮賣場已綁在別的賣場 → 預設匯入那裡
-        const fileShopId = (parsed[0] || {}).shopId;
-        const bound = fileShopId && state.shops.find(s => s.shopeeShopId === fileShopId);
-        im.targetId = bound ? bound.id : currentShop().id;
+        if (pickTarget) {
+            // 檔案的蝦皮賣場已綁在別的賣場 → 預設匯入那裡
+            const fileShopId = (parsed[0] || {}).shopId;
+            const bound = fileShopId && state.shops.find(s => s.shopeeShopId === fileShopId);
+            im.targetId = bound ? bound.id : currentShop().id;
+        }
         renderImportPlan();
     }
 
@@ -898,7 +917,7 @@ ${def.hint ? `<p class="hint mt-2">${def.hint}</p>` : ''}`;
         out.push(`<table class="table im-table"><tbody>
 <tr><td>新增商品</td><td class="text-right">${plan.add.length}</td></tr>
 <tr><td>更新既有商品（售價、庫存、名稱、分類、備貨天數以新檔為準；進價、備註、手動類別保留）</td><td class="text-right">${plan.update.length}</td></tr>
-${plan.missing.length ? `<tr><td>這次檔案沒有的商品（保留，標示「本次未匯入」）</td><td class="text-right">${plan.missing.length}</td></tr>` : ''}
+${plan.missing.length ? `<tr><td>這次檔案沒有的商品（保留，標示「本次未匯入」）<br><small class="text-muted">蝦皮把檔案拆成多份時，請確認每一份都選了</small></td><td class="text-right">${plan.missing.length}</td></tr>` : ''}
 ${plan.needOther.length ? `<tr><td><i class="bi bi-exclamation-triangle text-accent"></i> 新商品缺另一份檔案，這次不會新增</td><td class="text-right">${plan.needOther.length}</td></tr>` : ''}
 </tbody></table>`);
         const cs = plan.catStats;
@@ -931,11 +950,12 @@ ${plan.unmatched.map(u => `<div class="flex flex-wrap items-center gap-2 py-2 bo
             state.shops.push(target);
             im.plan = SD.planImport(target, im.files, ctx);
         } else target = state.shops.find(s => s.id === im.targetId);
-        SD.applyImportPlan(target, im.plan, ctx, { keepPendingDrafts: im.keepDrafts, catPicks: im.catPicks, salesFileB64: im.b64, salesFileTime: im.fileTime });
+        const salesFiles = im.entries.filter(e => e.parsed && e.parsed.type === 'sales').map(e => ({ name: e.name, fileTime: e.parsed.fileTime, b64: e.b64 }));
+        SD.applyImportPlan(target, im.plan, ctx, { keepPendingDrafts: im.keepDrafts, catPicks: im.catPicks, salesFiles });
         state.activeShopId = target.id;
         if (!save()) {
-            // 多半是原檔太大：不存原檔再試一次
-            target.salesFile = null;
+            // 多半是原檔太大：原檔一份都不存再試一次（只存部分會讓部分修改匯不出去）
+            target.salesFiles = [];
             if (save()) toast('已匯入，但瀏覽器空間不足，沒有保存「價格及庫存」原檔；要產生批次更新檔時請重新上傳。');
             else {
                 state = JSON.parse(snapshot);
@@ -1114,20 +1134,26 @@ ${plan.unmatched.map(u => `<div class="flex flex-wrap items-center gap-2 py-2 bo
 
     // ---------- 產生批次更新檔 ----------
     // 原檔裡找得到的待匯出規格（找不到的：規格在蝦皮已刪除、或原檔是另一次匯出）
+    // 蝦皮拆檔時有多份原檔：每個修改歸到含有它的那份，各自產生一個批次更新檔
     let exportCtx = null;
     async function openExport() {
         const shop = currentShop();
         const all = SD.pendingChanges(shop);
-        let inFile = null;
-        if (shop.salesFile) {
-            try { inFile = await SX.salesVariationIds(b64ToBytes(shop.salesFile.b64)); } catch (e) { inFile = null; }
+        const files = shop.salesFiles || [];
+        let fileIds = null;
+        if (files.length) {
+            try {
+                fileIds = [];
+                for (const f of files) fileIds.push({ ids: await SX.salesVariationIds(b64ToBytes(f.b64)), time: f.fileTime || f.importedAt });
+            } catch (e) { fileIds = null; }
         }
-        const changes = inFile ? all.filter(c => inFile.has(c.v.shopeeVarId)) : [];
-        const skipped = inFile ? all.filter(c => !inFile.has(c.v.shopeeVarId)) : [];
+        const assigned = fileIds ? SD.assignChangesToFiles(all, fileIds) : { groups: [], skipped: [] };
+        const changes = assigned.groups.flatMap(g => g.changes);
+        const skipped = fileIds ? assigned.skipped : [];
         const problems = SD.validateChanges(shop, changes);
-        exportCtx = { changes };
+        exportCtx = { changes, groups: assigned.groups };
         const out = [];
-        if (!shop.salesFile || !inFile) out.push('<div class="note"><i class="bi bi-x-circle text-accent"></i> 找不到可用的「價格及庫存」原檔，請先重新匯入。</div>');
+        if (!fileIds) out.push('<div class="note"><i class="bi bi-x-circle text-accent"></i> 找不到可用的「價格及庫存」原檔，請先重新匯入。</div>');
         else if (SD.isStale(shop)) out.push(`<div class="note"><i class="bi bi-clock-history text-accent"></i> 資料來自 ${fmtTime(SD.salesDataTime(shop))}，已超過 24 小時。下表每一列的庫存都會寫回檔案，期間若有賣出可能造成超賣；建議先到蝦皮重新下載、匯入後再產生。</div>`);
         if (problems.length) {
             out.push(`<div class="note"><div class="mb-1"><i class="bi bi-x-circle text-accent"></i> 以下問題要先修正（蝦皮會拒收）：</div><ul class="list-disc pl-5">${problems.map(x => `<li>${esc(x.product.name.slice(0, 40))}${x.v ? ' ' + esc(x.v.name) : ''}：${esc(x.text)}</li>`).join('')}</ul></div>`);
@@ -1136,6 +1162,7 @@ ${plan.unmatched.map(u => `<div class="flex flex-wrap items-center gap-2 py-2 bo
             out.push(`<div class="note-plain"><div class="mb-1">${skipped.length} 個修改不在目前保存的「價格及庫存」原檔裡（可能已在蝦皮刪除），這次不會匯出，修改仍保留：</div><ul class="list-disc pl-5">${skipped.slice(0, 8).map(({ product, v }) => `<li>${esc(product.name.slice(0, 40))} ${esc(v.name)}</li>`).join('')}${skipped.length > 8 ? '<li>…</li>' : ''}</ul></div>`);
         }
         if (changes.length) {
+            if (assigned.groups.length > 1) out.push(`<p class="note-plain"><i class="bi bi-files"></i> 這些修改分散在 ${assigned.groups.length} 份蝦皮原檔裡，會產生 <strong>${assigned.groups.length} 個批次更新檔</strong>（檔名結尾 _1、_2…），請每一個都上傳到蝦皮。瀏覽器若詢問是否允許下載多個檔案，請選允許。</p>`);
             out.push(`<p>檔案只會包含下列 <strong>${changes.length}</strong> 個規格，其他規格不會出現在檔案裡，蝦皮也不會更動。</p>
 <p class="note"><i class="bi bi-exclamation-triangle text-accent"></i> 蝦皮的批次模板規定<strong>售價和庫存都必填</strong>，所以只改售價的規格，庫存也會照下表的數字（匯入當時的庫存）寫回；只改庫存的規格，售價同理。</p>`);
             out.push(`<div class="table-scroll"><table class="table"><thead><tr><th>商品／規格</th><th class="text-right">寫入售價</th><th class="text-right">一般日淨利</th><th class="text-right">寫入庫存</th></tr></thead><tbody>` +
@@ -1152,7 +1179,8 @@ ${plan.unmatched.map(u => `<div class="flex flex-wrap items-center gap-2 py-2 bo
         }
         out.push(`<p class="hint"><i class="bi bi-info-circle"></i> 下載後到蝦皮賣家中心 →「我的商品」→「商品批次編輯工具」→「更新商品資料」→ 上傳檔案。上傳後蝦皮會回傳結果，失敗的列會寫在「失敗原因」欄。下次從蝦皮匯入時，已生效的修改會自動清除標記。</p>`);
         $('exportBody').innerHTML = out.join('');
-        $('exportOk').disabled = !inFile || problems.length > 0 || !changes.length;
+        $('exportOk').textContent = assigned.groups.length > 1 ? `下載 ${assigned.groups.length} 個批次更新檔` : '下載批次更新檔';
+        $('exportOk').disabled = !fileIds || problems.length > 0 || !changes.length;
         modal('exportModal').show();
     }
 
@@ -1160,10 +1188,15 @@ ${plan.unmatched.map(u => `<div class="flex flex-wrap items-center gap-2 py-2 bo
         const shop = currentShop();
         const changes = exportCtx ? exportCtx.changes : [];
         if (!changes.length) return;
-        const map = new Map(changes.map(({ v }) => [v.shopeeVarId, { price: SD.effectivePrice(v), stock: v.draft.stock != null ? v.draft.stock : v.stock }]));
         $('exportOk').disabled = true;
         try {
-            const { bytes } = await SX.buildSalesUpdate(b64ToBytes(shop.salesFile.b64), map);
+            // 每份原檔各產生一個；全部產生成功才繼續，避免只下載到一部分
+            const outputs = [];
+            for (const g of exportCtx.groups) {
+                const map = new Map(g.changes.map(({ v }) => [v.shopeeVarId, { price: SD.effectivePrice(v), stock: v.draft.stock != null ? v.draft.stock : v.stock }]));
+                const { bytes } = await SX.buildSalesUpdate(b64ToBytes(shop.salesFiles[g.index].b64), map);
+                outputs.push(bytes);
+            }
             // 先把「已匯出」存起來，存不了就不下載，避免重新整理後又被當成待匯出
             const prev = changes.map(({ v }) => v.draft.status);
             SD.markExported(changes);
@@ -1175,10 +1208,15 @@ ${plan.unmatched.map(u => `<div class="flex flex-wrap items-center gap-2 py-2 bo
             const d = new Date();
             const p = n => String(n).padStart(2, '0');
             const ts = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-            download(`mass_update_sales_info_${shop.shopeeShopId || 'shop'}_${ts}.xlsx`, new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+            const xlsxType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+            for (let i = 0; i < outputs.length; i++) {
+                if (i) await new Promise(r => setTimeout(r, 400)); // 連續觸發太快，部分瀏覽器只會下載第一個
+                const suffix = outputs.length > 1 ? `_${i + 1}` : '';
+                download(`mass_update_sales_info_${shop.shopeeShopId || 'shop'}_${ts}${suffix}.xlsx`, new Blob([outputs[i]], { type: xlsxType }));
+            }
             modal('exportModal').hide();
             renderShopee();
-            toast(`已下載批次更新檔（${changes.length} 個規格）`);
+            toast(outputs.length > 1 ? `已下載 ${outputs.length} 個批次更新檔（共 ${changes.length} 個規格），請每一個都上傳到蝦皮` : `已下載批次更新檔（${changes.length} 個規格）`);
         } catch (e) {
             toast('產生失敗：' + e.message);
             $('exportOk').disabled = false;
@@ -1416,6 +1454,7 @@ ${plan.unmatched.map(u => `<div class="flex flex-wrap items-center gap-2 py-2 bo
                     break;
                 }
                 case 'import-shopee': openImport(); break;
+                case 'im-remove': im.entries = im.entries.filter(x => x.key !== t.dataset.key); onImportEntriesChanged(false); break;
                 case 'im-pick': {
                     const catId = t.dataset.cat;
                     const u = im.plan.unmatched.find(x => x.catId === catId);

@@ -57,8 +57,9 @@ test('蝦皮匯入：新增、去重、保留自填欄位、缺席標示', () =>
     const shop = SD.newShop('t');
     let plan = SD.planImport(shop, files(ROWS), ctx);
     assert.equal(plan.add.length, 2);
-    SD.applyImportPlan(shop, plan, ctx, { salesFileB64: 'AA==' });
+    SD.applyImportPlan(shop, plan, ctx, { salesFiles: [{ name: 's.xlsx', fileTime: null, b64: 'AA==' }] });
     assert.equal(shop.shopeeShopId, '123');
+    assert.deepEqual(shop.salesFiles.map(f => f.b64), ['AA==']);
     assert.equal(shop.products.length, 2);
     assert.equal(shop.products[1].preorder, '3');
     assert.equal(SD.resolveRate(shop.products[0], 'general', ctx), 8.5);
@@ -86,6 +87,74 @@ test('蝦皮匯入：只有一份檔案時不新增、不同賣場 ID 擋下或�
     assert.equal(SD.planImport(shop, [sales, { ...dts, shopId: '999' }], ctx).errors.length, 1);
     shop.shopeeShopId = '777';
     assert.equal(SD.planImport(shop, [sales, dts], ctx).warnings[0].code, 'shop-mismatch');
+});
+
+test('蝦皮拆檔：多份合併、重複規格取最新、不同賣場擋下、一份都沒漏', () => {
+    const ctx = mkCtx();
+    const shop = SD.newShop('t');
+    const [s, d] = files(ROWS);
+    // 「價格及庫存」拆成兩份（V3 只在第二份），「備貨天數」拆成三份
+    const s1 = { ...s, fileName: 's1.xlsx', fileTime: 1000, rows: s.rows.slice(0, 2) };
+    const s2 = { ...s, fileName: 's2.xlsx', fileTime: 2000, rows: s.rows.slice(2) };
+    const ds = d.rows.map((r, i) => ({ ...d, fileName: `d${i}.xlsx`, rows: [r] }));
+    let plan = SD.planImport(shop, [s1, ...ds, s2], ctx);
+    assert.deepEqual(plan.errors, []);
+    assert.equal(plan.add.length, 2);
+    assert.equal(plan.sales.rows.length, 3);
+    assert.equal(plan.dts.rows.length, 3);
+    assert.equal(plan.sales.parts.length, 2);
+
+    // 同一個規格出現在兩份：以檔名時間最新的為準（與選檔順序無關）；讀不到時間的當最舊
+    const newer = { ...s, fileName: 'new.xlsx', fileTime: 3000, rows: [{ ...s.rows[0], price: 1500 }] };
+    const noTime = { ...s, fileName: 'x.xlsx', fileTime: null, rows: [{ ...s.rows[0], price: 1 }] };
+    plan = SD.planImport(shop, [newer, s1, noTime], ctx);
+    assert.equal(plan.sales.rows.find(r => r.variationId === 'V1').price, 1500);
+    assert.equal(plan.sales.rows.length, 2);
+    // 同一份選了兩次：結果和一份相同
+    assert.equal(SD.planImport(shop, [s1, s1], ctx).sales.rows.length, 2);
+
+    // 任何一份來自不同蝦皮賣場：整批擋下，訊息列出檔名
+    plan = SD.planImport(shop, [s1, { ...s2, shopId: '999' }, ...ds], ctx);
+    assert.equal(plan.errors.length, 1);
+    assert.ok(plan.errors[0].includes('s2.xlsx') && plan.errors[0].includes('999'));
+});
+
+test('蝦皮拆檔：原檔多份保存、資料時間取最舊、修改分配回各自原檔', () => {
+    const ctx = mkCtx();
+    const shop = SD.newShop('t');
+    SD.applyImportPlan(shop, SD.planImport(shop, files(ROWS), ctx), ctx, {
+        now: 9000,
+        salesFiles: [{ name: 'a.xlsx', fileTime: 5000, b64: 'AA==' }, { name: 'b.xlsx', fileTime: 3000, b64: 'AQ==' }, { name: 'c.xlsx', fileTime: null, b64: 'Ag==' }],
+    });
+    assert.equal(shop.salesFiles.length, 3);
+    assert.equal(SD.oldestSalesFile(shop).name, 'b.xlsx');
+    assert.equal(SD.salesDataTime(shop), 3000); // c 沒有檔名時間 → 用匯入時間 9000，不是最舊
+    assert.equal(SD.isStale(shop, 3000 + SD.STALE_MS + 1), true);
+    assert.equal(SD.isStale(shop, 3000 + SD.STALE_MS), false);
+
+    const [v1, v2] = shop.products[0].variations;
+    const v3 = shop.products[1].variations[0];
+    [v1, v2, v3].forEach(v => SD.setDraft(v, 'price', 1234));
+    const changes = SD.pendingChanges(shop);
+    // V1 在 0、1 兩份（取時間新的 0）；V2 只在 1；V3 不在任何一份
+    const r = SD.assignChangesToFiles(changes, [
+        { ids: new Set(['V1']), time: 5000 },
+        { ids: new Set(['V1', 'V2']), time: 3000 },
+        { ids: new Set(['X']), time: null },
+    ]);
+    assert.deepEqual(r.groups.map(g => [g.index, g.changes.map(c => c.v.shopeeVarId)]), [[0, ['V1']], [1, ['V2']]]);
+    assert.deepEqual(r.skipped.map(c => c.v.shopeeVarId), ['V3']);
+});
+
+test('舊資料：單份 salesFile 轉成 salesFiles', () => {
+    const old = { id: 's', name: 'x', settings: { hasProdInv: false }, products: [], salesFile: { name: 'a.xlsx', importedAt: 1, fileTime: 2, b64: 'AA==' } };
+    const none = { id: 't', name: 'y', settings: { hasProdInv: false }, products: [], salesFile: null };
+    SD.migrateShops([old, none]);
+    assert.deepEqual(old.salesFiles, [{ name: 'a.xlsx', importedAt: 1, fileTime: 2, b64: 'AA==' }]);
+    assert.equal('salesFile' in old, false);
+    assert.deepEqual(none.salesFiles, []);
+    assert.equal(SD.salesDataTime(old), 2);
+    assert.equal(SD.salesDataTime(none), null);
 });
 
 test('調價草稿：待匯出、檢查規則、匯出後重匯比對', () => {
@@ -177,7 +246,7 @@ test('規格摘要、刪除規格、一鍵清除', () => {
     ];
     shop.products = [own, sp];
     shop.shopeeShopId = '123';
-    shop.salesFile = { b64: 'AA==' };
+    shop.salesFiles = [{ b64: 'AA==' }];
     const sum = SD.variationSummary(shop, [sp], ctx);
     assert.deepEqual([sum.products, sum.variations, sum.loss, sum.incomplete], [1, 3, 1, 1]);
     assert.equal(SD.variationSummary(shop, [own], ctx).variations, 1);
@@ -190,7 +259,7 @@ test('規格摘要、刪除規格、一鍵清除', () => {
     shop.products.push(sp);
     assert.equal(SD.clearShopee(shop), 1);
     assert.deepEqual(shop.products.map(p => p.name), ['own']);
-    assert.deepEqual([shop.salesFile, shop.shopeeShopId], [null, null]);
+    assert.deepEqual([shop.salesFiles, shop.shopeeShopId], [[], null]);
 });
 
 test('快速計算已存設定搬進賣場：只搬新制、沒有賣場就建、存檔失敗不動', () => {

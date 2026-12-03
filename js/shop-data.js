@@ -38,7 +38,7 @@
         return {
             id: uid(), name: name || '我的賣場', createdAt: Date.now(),
             settings: { ...DEFAULT_SETTINGS, ...(settings || {}) },
-            shopeeShopId: null, products: [], salesFile: null, lastImportAt: null,
+            shopeeShopId: null, products: [], salesFiles: [], lastImportAt: null,
         };
     }
 
@@ -59,6 +59,9 @@
             // 欄位缺漏的資料（手改或舊版）補齊，避免後面的程式丟例外
             if (!Array.isArray(shop.products)) shop.products = [];
             if (!shop.settings || typeof shop.settings !== 'object') shop.settings = { ...DEFAULT_SETTINGS };
+            // 「價格及庫存」原檔：舊版只存一份（salesFile），改成可存多份分檔（salesFiles）
+            if (!Array.isArray(shop.salesFiles)) shop.salesFiles = shop.salesFile && shop.salesFile.b64 ? [shop.salesFile] : [];
+            delete shop.salesFile;
             if (shop.settings.hasProdInv != null) return;
             shop.settings.hasProdInv = false;
             (shop.products || []).forEach(p => { p.hasProdInv = p.hasProdInv ? true : null; });
@@ -244,7 +247,7 @@
     function clearShopee(shop) {
         const n = shop.products.filter(p => p.shopeeItemId).length;
         shop.products = shop.products.filter(p => !p.shopeeItemId);
-        shop.salesFile = null;
+        shop.salesFiles = [];
         shop.shopeeShopId = null;
         shop.lastImportAt = null;
         return n;
@@ -403,15 +406,35 @@
 
     const PREORDER_FROM_DTS = (d) => { const n = parseInt(d, 10); return n >= 3 ? '3' : n === 2 ? '2' : '0'; };
 
-    // files：parseShopeeXlsx 的結果陣列（最多一份 sales、一份 dts）
+    // 商品太多時蝦皮會把同一種模板拆成多份：合併成一份。
+    // 同一個規格出現在多份時，以檔名時間（fileTime）最新的為準；讀不到時間的當最舊，時間相同取後選的
+    function mergeShopeeParts(parts) {
+        if (!parts.length) return null;
+        const t = f => (f.fileTime == null ? -Infinity : f.fileTime);
+        const ordered = parts.map((f, i) => ({ f, i })).sort((a, b) => t(a.f) - t(b.f) || a.i - b.i).map(x => x.f);
+        const rows = new Map();
+        ordered.forEach(f => f.rows.forEach(r => rows.set(`${r.productId}|${r.variationId}`, r)));
+        return {
+            type: parts[0].type,
+            shopId: (parts.find(f => f.shopId) || {}).shopId || null,
+            fileName: parts.map(f => f.fileName).join('、'),
+            parts: parts.map(f => ({ fileName: f.fileName, fileTime: f.fileTime == null ? null : f.fileTime, rows: f.rows.length })),
+            rows: [...rows.values()],
+        };
+    }
+
+    // files：parseShopeeXlsx 的結果陣列（「價格及庫存」「備貨天數」各可多份，蝦皮拆檔時會有好幾份）
     // 回傳 plan（不改 state），介面確認後呼叫 applyImportPlan
     function planImport(shop, files, ctx) {
-        const sales = files.find(f => f.type === 'sales') || null;
-        const dts = files.find(f => f.type === 'dts') || null;
+        const list = files.filter(f => f && f.type);
+        const sales = mergeShopeeParts(list.filter(f => f.type === 'sales'));
+        const dts = mergeShopeeParts(list.filter(f => f.type === 'dts'));
         const errors = [];
         const warnings = [];
-        if (sales && dts && sales.shopId && dts.shopId && sales.shopId !== dts.shopId) {
-            errors.push(`兩份檔案來自不同的蝦皮賣場（${sales.shopId}、${dts.shopId}），請重新下載同一個賣場的檔案。`);
+        const byShopId = new Map();
+        list.forEach(f => { if (f.shopId) byShopId.set(f.shopId, (byShopId.get(f.shopId) || []).concat(f.fileName)); });
+        if (byShopId.size > 1) {
+            errors.push(`這些檔案來自不同的蝦皮賣場：${[...byShopId].map(([id, names]) => `${id}（${names.join('、')}）`).join('；')}。請只選同一個賣場的檔案。`);
         }
         const fileShopId = (sales && sales.shopId) || (dts && dts.shopId) || null;
         if (shop.shopeeShopId && fileShopId && shop.shopeeShopId !== fileShopId) {
@@ -471,7 +494,7 @@
         return { sales, dts, fileShopId, errors, warnings, add, update, needOther, missing, unmatched: [...unmatched.values()], catStats, pendingDrafts, exportedMatched, exportedMismatched };
     }
 
-    // options：{ keepPendingDrafts: true, catPicks: { catId: path }, salesFileB64, now }
+    // options：{ keepPendingDrafts: true, catPicks: { catId: path }, salesFiles: [{ name, fileTime, b64 }], now }
     function applyImportPlan(shop, plan, ctx, options) {
         const opt = { keepPendingDrafts: true, catPicks: {}, ...(options || {}) };
         const now = opt.now || Date.now();
@@ -522,7 +545,9 @@
         if (!opt.keepPendingDrafts) plan.pendingDrafts.forEach(({ v }) => { v.draft = null; });
 
         if (plan.fileShopId && !shop.shopeeShopId) shop.shopeeShopId = plan.fileShopId;
-        if (plan.sales && opt.salesFileB64) shop.salesFile = { name: plan.sales.fileName, importedAt: now, fileTime: opt.salesFileTime || null, b64: opt.salesFileB64 };
+        if (plan.sales && Array.isArray(opt.salesFiles) && opt.salesFiles.length) {
+            shop.salesFiles = opt.salesFiles.map(f => ({ name: f.name, importedAt: now, fileTime: f.fileTime || null, b64: f.b64 }));
+        }
         shop.lastImportAt = now;
         return shop;
     }
@@ -571,10 +596,35 @@
         changes.forEach(({ v }) => { if (v.draft) v.draft.status = 'exported'; });
     }
 
-    // 資料時間：優先用蝦皮檔名的產生時間（匯入三天前下載的檔案也要算過期）
+    // 匯出：每個待匯出規格歸到含有它的原檔（多份都有時取檔名時間最新的，和匯入合併規則一致）
+    // fileIds：每份原檔的 { ids: Set(選項 ID), time }，順序同 shop.salesFiles
+    // 回傳 { groups: [{ index, changes }]（依原檔順序，只列有修改的）, skipped }
+    function assignChangesToFiles(changes, fileIds) {
+        const t = f => (f.time == null ? -Infinity : f.time);
+        const groups = new Map();
+        const skipped = [];
+        for (const c of changes) {
+            let best = -1;
+            fileIds.forEach((f, i) => {
+                if (!f || !f.ids.has(c.v.shopeeVarId)) return;
+                if (best < 0 || t(f) >= t(fileIds[best])) best = i;
+            });
+            if (best < 0) { skipped.push(c); continue; }
+            if (!groups.has(best)) groups.set(best, []);
+            groups.get(best).push(c);
+        }
+        return { groups: [...groups].sort((a, b) => a[0] - b[0]).map(([index, list]) => ({ index, changes: list })), skipped };
+    }
+
+    // 資料時間：優先用蝦皮檔名的產生時間（匯入三天前下載的檔案也要算過期）；多份分檔取最舊的
+    function salesFileTime(f) { return f.fileTime || f.importedAt; }
+    function oldestSalesFile(shop) {
+        const list = (shop.salesFiles || []).filter(f => salesFileTime(f) != null);
+        return list.length ? list.reduce((a, b) => (salesFileTime(b) < salesFileTime(a) ? b : a)) : null;
+    }
     function salesDataTime(shop) {
-        if (!shop.salesFile) return null;
-        return shop.salesFile.fileTime || shop.salesFile.importedAt;
+        const f = oldestSalesFile(shop);
+        return f ? salesFileTime(f) : null;
     }
 
     function isStale(shop, now) {
@@ -721,7 +771,7 @@
         buildFeeIndex, shopeeCategoryPath, matchFeePath, resolveFeePath, resolveRate,
         variationCost, effectivePrice, engineSettings, variationMetrics, variationSummary, deleteVariations, clearShopee, requiredPrice,
         settingsFromQuery, productFromQuery, settingsDiff, quickCalcQuery, productFromSavedConfig, migrateQuickConfigs, migrateQuickConfigsInStorage, QUICK_KEY, QUICK_BACKUP_KEY,
-        planImport, applyImportPlan, setDraft, pendingChanges, validateChanges, markExported, isStale, salesDataTime, shopCsv, feeToCsv, feeFromCsv, parseCsvRows, productsFromCsv, MAX_STOCK,
+        planImport, applyImportPlan, setDraft, pendingChanges, validateChanges, markExported, isStale, salesDataTime, oldestSalesFile, assignChangesToFiles, mergeShopeeParts, shopCsv, feeToCsv, feeFromCsv, parseCsvRows, productsFromCsv, MAX_STOCK,
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.ShopData = api;
