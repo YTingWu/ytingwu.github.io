@@ -25,7 +25,7 @@ const NAV = { active_index: '', active_shop: '', active_old: '', active_faq: '',
 const PAGES = {
     'index.html': {
         ...NAV, active_index: ACTIVE,
-        modal_autoshow: 'true',
+        modal_autoshow: 'false',
         modal_buttons: `${MODAL_BTN_GO_OLD}\n                    ${MODAL_BTN_USE_NEW}`,
     },
     'old.html': {

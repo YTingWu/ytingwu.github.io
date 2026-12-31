@@ -1,6 +1,5 @@
 // announcement.js — 12/11 新制公告（全站 header 的公告鈕）
-// 首頁已改為新制；只有彈窗標了 data-autoshow="true" 的頁面（首頁）會自動跳出一次，提醒 12/10 以前的訂單用舊制。
-// 其他頁點 header 公告鈕才打開。
+// 目前所有頁面都不自動跳出，點 header 公告鈕才打開；要恢復自動跳出，把 build-partials.mjs 該頁的 modal_autoshow 改成 true。
 (function () {
     'use strict';
 
